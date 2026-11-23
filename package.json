@@ -2,12 +2,21 @@
   "name": "pi-clean-chat",
   "version": "0.1.0",
   "description": "Manually toggle clean chat mode (alt+h or /clean-chat) to hide thinking, intermediate assistant replies, and all non user/assistant messages. Saved per session.",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "license": "MIT",
   "author": "tianrendong",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tianrendong/pi-clean-chat.git"
+  },
+  "homepage": "https://github.com/tianrendong/pi-clean-chat#readme",
   "type": "module",
   "pi": {
-    "extensions": ["./extensions"]
+    "extensions": [
+      "./extensions"
+    ]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

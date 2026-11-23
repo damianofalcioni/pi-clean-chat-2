@@ -10,5 +10,5 @@ The setting is saved per session and restored on resume.
 ## Install
 
 ```sh
-pi install git:github.com/tianrendong/pi-clean-chat
+pi install npm:pi-clean-chat
 ```
