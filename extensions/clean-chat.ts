@@ -1,14 +1,13 @@
 /**
- * Clean chat view: toggle hiding every transcript item that is not a user,
- * skill invocation, assistant message, or /session info (tool calls/results, bash executions, custom messages,
- * compaction/branch summaries, notices, errors, startup banners, ...),
- * assistant thinking blocks, and intermediate assistant replies (tool-calling
- * replies that are not the last visible reply of their user turn).
+ * Clean chat view: keep all user messages, assistant replies (including text
+ * sent alongside tool calls), skill invocations, notices, and visible
+ * extension messages. Hide thinking blocks, tool calls/results, and other
+ * transcript items. Adapted from pi-clean-chat by Tianren Dong.
  *
  * Shortcut: alt+h   Command: /clean-chat  (both toggle)
  *
- * Clean chat is only changed manually. The setting is saved per session as a
- * custom session entry and restored when the session is started/resumed.
+ * Clean chat is enabled by default. Manual changes are saved per session as
+ * custom session entries and restored when the session is resumed or reloaded.
  *
  * Pi has no public API for filtering the transcript, so this wraps the
  * render() of the interactive chat container. The mode flag lives on the
@@ -16,6 +15,7 @@
  */
 import {
 	AssistantMessageComponent,
+	CustomMessageComponent,
 	type ExtensionAPI,
 	type ExtensionContext,
 	SkillInvocationMessageComponent,
@@ -27,41 +27,16 @@ const SHORTCUT = "alt+h";
 /** Clean chat filtering enabled. */
 const STATE = Symbol.for("pi.clean-chat.hidden");
 const PATCHED = Symbol.for("pi.clean-chat.patched");
+const CHAT_PATCHED = Symbol.for("pi.clean-chat.render-with-extension-output");
 /** Per assistant component: whether it currently renders thinking blocks. */
 const FULL = Symbol.for("pi.clean-chat.full");
-/** Also hide intermediate (non-terminal) assistant replies of each user turn. */
-const TERMINAL_ONLY = true;
 /** Custom session entry type that stores the per-session setting. */
 const ENTRY_TYPE = "clean-chat";
 const KEEP = new Set(["UserMessageComponent", "AssistantMessageComponent", "SkillInvocationMessageComponent"]);
-/** Components that start a new user turn. */
-const TURN_START = new Set(["UserMessageComponent", "SkillInvocationMessageComponent"]);
-/** Per component: cached result of isSessionInfo(). */
-const SESSION_INFO = Symbol.for("pi.clean-chat.session-info");
-const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-
-/**
- * Output of the /session command: a ThemedText whose build() starts with
- * "Session Info". Detected by content since ThemedText is not exported.
- */
-function isSessionInfo(c: Comp): boolean {
-	if (typeof c[SESSION_INFO] === "boolean") return c[SESSION_INFO] as boolean;
-	let result = false;
-	const build = (c as { build?: unknown }).build;
-	if (typeof build === "function") {
-		try {
-			const text = build.call(c);
-			result = typeof text === "string" && text.replace(ANSI, "").trimStart().startsWith("Session Info");
-		} catch {
-			result = false;
-		}
-	}
-	c[SESSION_INFO] = result;
-	return result;
-}
-
-/** Components shown in clean chat mode. */
-const kept = (c: Comp) => KEEP.has(kind(c)) || isSessionInfo(c);
+// Pi uses ThemedText for both extension notifications and its own notices.
+// Keep those, plus visible custom messages and rendered custom entries. This
+// set is separate from KEEP so notices don't make us mistake the header for chat.
+const OUTPUT = new Set(["ThemedText", "CustomMessageComponent", "CustomEntryComponent"]);
 
 type Comp = { render(width: number): string[]; children?: Comp[]; [k: symbol]: unknown; mouseLayout?: unknown };
 
@@ -72,6 +47,7 @@ type Comp = { render(width: number): string[]; children?: Comp[]; [k: symbol]: u
 const CLASSES: [abstract new (...args: never[]) => unknown, string][] = [
 	[UserMessageComponent, "UserMessageComponent"],
 	[AssistantMessageComponent, "AssistantMessageComponent"],
+	[CustomMessageComponent, "CustomMessageComponent"],
 	[SkillInvocationMessageComponent, "SkillInvocationMessageComponent"],
 	[Spacer, "Spacer"],
 ];
@@ -132,12 +108,10 @@ function syncThinking(kids: Comp[], full: (index: number) => boolean) {
 	});
 }
 
-const hasToolCalls = (c: Comp) =>
-	(c as AssistantComp).lastMessage?.content?.some((b) => b.type === "toolCall") ?? false;
-
 function patch(chat: Comp) {
-	if (chat[PATCHED]) return;
-	chat[PATCHED] = true;
+	if (chat[CHAT_PATCHED]) return;
+	// Use a separate marker so /reload can replace the npm version's filter.
+	chat[CHAT_PATCHED] = true;
 	const original = chat.render.bind(chat);
 	chat.render = (width: number) => {
 		const kids = chat.children ?? [];
@@ -145,30 +119,6 @@ function patch(chat: Comp) {
 		syncThinking(kids, () => !on);
 		if (!on) return original(width);
 
-		// Pass 1: render kept messages.
-		const outputs = new Map<Comp, string[]>();
-		for (const child of kids) if (kept(child)) outputs.set(child, child.render(width));
-		// Hide intermediate assistant replies: those with tool calls that are not
-		// the last visible reply of their user turn. Replies without tool calls
-		// are terminal (final answer, error, abort) and always stay, so missing
-		// turn boundaries (image-only prompts, extension triggered turns) can only
-		// under-hide, never hide a final answer. Keeping the last visible reply
-		// covers thinking-only final replies.
-		const hidden = new Set<Comp>();
-		if (TERMINAL_ONLY) {
-			let segment: Comp[] = [];
-			const flush = () => {
-				for (const c of segment.slice(0, -1)) if (hasToolCalls(c)) hidden.add(c);
-				segment = [];
-			};
-			for (const child of kids) {
-				const name = kind(child);
-				if (TURN_START.has(name)) flush();
-				else if (name === "AssistantMessageComponent" && outputs.get(child)!.length > 0) segment.push(child);
-			}
-			flush();
-		}
-		// Pass 2: assemble.
 		const lines: string[] = [];
 		const mouseChildren: { component: Comp; height: number }[] = [];
 		let pendingSpacer: Comp | undefined;
@@ -187,9 +137,9 @@ function patch(chat: Comp) {
 				// Keep at most one spacer, and only right before a kept message.
 				pendingSpacer ??= child;
 				return;
-			} else if (outputs.has(child)) {
-				out = hidden.has(child) ? [] : outputs.get(child)!;
-				if (out.length === 0) return; // hidden or thinking-only reply
+			} else if (KEEP.has(name) || OUTPUT.has(name)) {
+				out = child.render(width);
+				if (out.length === 0) return;
 				emitPendingSpacer();
 			}
 			mouseChildren.push({ component: child, height: out.length });
@@ -200,14 +150,14 @@ function patch(chat: Comp) {
 	};
 }
 
-/** Latest saved clean chat setting of the current session (default off). */
+/** Latest saved clean chat setting of the current session (default on). */
 function savedState(ctx: ExtensionContext): boolean {
 	const entries = ctx.sessionManager.getEntries() as { type: string; customType?: string; data?: unknown }[];
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const e = entries[i];
 		if (e.type === "custom" && e.customType === ENTRY_TYPE) return !!(e.data as { enabled?: boolean } | undefined)?.enabled;
 	}
-	return false;
+	return true;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -247,17 +197,18 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(`clean-chat ${next ? "enabled" : "disabled"}`, "info");
 	};
 
+	const description = "Toggle clean chat mode (keep messages and notices; hide thinking and tools)";
 	pi.registerShortcut(SHORTCUT, {
-		description: "Toggle clean chat mode (hide thinking and non user/assistant messages)",
+		description,
 		handler: (ctx) => toggle(ctx),
 	});
 
 	pi.registerCommand("clean-chat", {
-		description: "Toggle clean chat mode (hide thinking and non user/assistant messages)",
+		description,
 		handler: async (_args, ctx) => toggle(ctx),
 	});
 
-	// Restore the saved per-session setting on startup, resume, new, fork and /reload.
+	// Apply the saved per-session setting, or default to enabled if none was saved.
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		apply(ctx, savedState(ctx));
